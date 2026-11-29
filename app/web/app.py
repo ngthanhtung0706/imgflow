@@ -207,6 +207,7 @@ def create_uploads():
     """
     body = request.get_json(silent=True) or {}
     files = body.get("files") or []
+    # Trình duyệt xin URL theo từng đợt nhỏ (xem app.js) để URL không hết hạn trước khi kịp PUT
     if not isinstance(files, list) or not 1 <= len(files) <= 500:
         return jsonify(error="can 1-500 file"), 400
 
@@ -315,19 +316,74 @@ LEFT JOIN products p ON p.id = i.product_id
 @app.get("/api/jobs")
 @login_required
 def list_jobs():
-    limit = min(int(request.args.get("limit", 300)), 1000)
+    """Danh sách job mới nhất của shop. Lọc ở server (?status=PENDING&q=ao) để tab lọc
+    thấy cả những ảnh nằm ngoài `limit` ảnh mới nhất."""
+    try:
+        limit = max(1, min(int(request.args.get("limit", 300)), 1000))
+    except ValueError:
+        return jsonify(error="limit khong hop le"), 400
+    status = (request.args.get("status") or "").upper()
+    q = (request.args.get("q") or "").strip()[:100]
+
+    where = ["j.shop_id = %s"]
+    params = [session["shop_id"]]
+    if status and status != "ALL":
+        if status not in db.JOB_STATUSES:
+            return jsonify(error="status khong hop le"), 400
+        where.append("j.status = %s")
+        params.append(status)
+    if q:
+        pattern = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where.append("(i.original_name ILIKE %s OR p.name ILIKE %s)")
+        params += [pattern, pattern]
+    where_sql = " WHERE " + " AND ".join(where)
+
     with db.connect() as conn:
         rows = conn.execute(
-            _JOB_SELECT + " WHERE j.shop_id = %s ORDER BY j.created_at DESC LIMIT %s",
-            (session["shop_id"], limit),
+            _JOB_SELECT + where_sql + " ORDER BY j.created_at DESC, j.id LIMIT %s",
+            (*params, limit),
         ).fetchall()
+        if len(rows) < limit:
+            total = len(rows)
+        else:
+            total = conn.execute(
+                "SELECT count(*) AS n FROM jobs j JOIN images i ON i.id = j.image_id "
+                "LEFT JOIN products p ON p.id = i.product_id" + where_sql,
+                params,
+            ).fetchone()["n"]
         counts = conn.execute(
             "SELECT status, count(*) AS n FROM jobs WHERE shop_id = %s GROUP BY status",
             (session["shop_id"],),
         ).fetchall()
     summary = {s: 0 for s in db.JOB_STATUSES}
     summary.update({r["status"]: r["n"] for r in counts})
-    return jsonify(summary=summary, jobs=[_job_json(r) for r in rows])
+    return jsonify(summary=summary, total=total, jobs=[_job_json(r) for r in rows])
+
+
+@app.post("/api/uploads/failed")
+@login_required
+def uploads_failed():
+    """Trình duyệt báo các ảnh PUT lên S3 không thành công -> FAILED ngay, không để PENDING mãi.
+
+    Body: {"job_ids": ["..."]}. Chỉ đụng job còn PENDING của chính shop này.
+    """
+    body = request.get_json(silent=True) or {}
+    ids = []
+    for raw in (body.get("job_ids") or [])[:500]:
+        try:
+            ids.append(uuid.UUID(str(raw)))
+        except ValueError:
+            continue
+    if not ids:
+        return jsonify(updated=0)
+    with db.connect() as conn:
+        n = conn.execute(
+            "UPDATE jobs SET status = 'FAILED', error = %s, finished_at = now() "
+            "WHERE shop_id = %s AND status = 'PENDING' AND id = ANY(%s)",
+            (db.ERR_UPLOAD_FAILED, session["shop_id"], ids),
+        ).rowcount
+    log.info("shop=%s bao %d anh tai len loi", session["shop_id"], n)
+    return jsonify(updated=n)
 
 
 @app.get("/api/stats")

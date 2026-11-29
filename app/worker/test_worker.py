@@ -166,6 +166,72 @@ def test_bo_qua_s3_test_event_va_key_la(env):
     assert worker.handle_message(_message("linh-tinh/abc.jpg")) is True
 
 
+# ---------------------------------------------------------------- quét job kẹt
+def _age(job_id, seconds, column="created_at"):
+    with db.connect() as conn:
+        conn.execute(f"UPDATE jobs SET {column} = now() - make_interval(secs => %s) WHERE id = %s",
+                     (seconds, job_id))
+
+
+def test_job_pending_khong_co_anh_tren_s3_thanh_FAILED(env):
+    worker, *_, shop_id = env
+    job_id, _ = _new_job(shop_id)          # PUT lên S3 không thành công -> không có event
+    _age(job_id, config.STALE_PENDING_SECONDS + 60)
+    worker.sweep_stuck_jobs()
+    st = _status(job_id)
+    assert st["status"] == "FAILED" and st["error"] == worker.MSG_NOT_UPLOADED
+
+
+def test_job_pending_moi_tao_chua_bi_dong_toi(env):
+    worker, *_, shop_id = env
+    job_id, _ = _new_job(shop_id)          # có thể trình duyệt vẫn đang tải lên
+    worker.sweep_stuck_jobs()
+    assert _status(job_id)["status"] == "PENDING"
+
+
+def test_job_pending_co_anh_nhung_mat_message_duoc_xu_ly(env):
+    worker, s3, _, shop_id = env
+    job_id, key = _new_job(shop_id)
+    s3.put_object(Bucket=config.ORIGINALS_BUCKET, Key=key, Body=_jpeg((500, 400)))
+    _age(job_id, config.STALE_PENDING_SECONDS + 60)
+    worker.sweep_stuck_jobs()
+    assert _status(job_id)["status"] == "DONE"
+
+
+def test_anh_toi_muon_sau_khi_bi_danh_chua_tai_len_van_duoc_xu_ly(env):
+    worker, s3, _, shop_id = env
+    job_id, key = _new_job(shop_id)
+    _age(job_id, config.STALE_PENDING_SECONDS + 60)
+    worker.sweep_stuck_jobs()
+    assert _status(job_id)["status"] == "FAILED"
+    # PUT xong muộn -> S3 event tới -> phải xử lý, không coi là "đã FAILED"
+    s3.put_object(Bucket=config.ORIGINALS_BUCKET, Key=key, Body=_jpeg((500, 400)))
+    assert worker.handle_message(_message(key)) is True
+    st = _status(job_id)
+    assert st["status"] == "DONE" and st["error"] is None
+
+
+def test_anh_hong_van_la_FAILED_vinh_vien(env):
+    worker, s3, _, shop_id = env
+    job_id, key = _new_job(shop_id)
+    s3.put_object(Bucket=config.ORIGINALS_BUCKET, Key=key, Body=b"hong")
+    worker.handle_message(_message(key) | {"ReceiptHandle": _receipt(env[2])})
+    with pytest.raises(worker.AlreadyFailed):
+        worker.claim_job(str(job_id))  # FAILED vì ảnh hỏng thì không xử lý lại
+
+
+def test_job_processing_ket_qua_so_lan_thu_thanh_FAILED(env):
+    worker, *_, shop_id = env
+    job_id, _ = _new_job(shop_id)
+    with db.connect() as conn:
+        conn.execute("UPDATE jobs SET status = 'PROCESSING', attempts = %s, started_at = now() WHERE id = %s",
+                     (config.MAX_RECEIVES, job_id))
+    _age(job_id, config.STALE_PROCESSING_SECONDS + 60, "started_at")
+    worker.sweep_stuck_jobs()
+    st = _status(job_id)
+    assert st["status"] == "FAILED" and st["error"] == worker.MSG_TOO_MANY
+
+
 # ---------------------------------------------------------------- logo watermark (không cần DB)
 def _logo_png(color=(0, 255, 0, 255), size=(300, 100)):
     buf = io.BytesIO()

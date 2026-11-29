@@ -14,6 +14,7 @@ import time
 import urllib.parse
 
 import boto3
+from botocore.exceptions import ClientError
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from common import config, db, naming
@@ -137,13 +138,16 @@ def claim_job(job_id):
 
     Job FAILED là trạng thái cuối: raise AlreadyFailed để không xử lý lại (và không nháy
     PROCESSING trên gallery) trong khi message đi nốt các lần nhận còn lại rồi sang DLQ.
+    Ngoại lệ: job FAILED chỉ vì "ảnh chưa tải lên" mà giờ S3 lại báo ảnh đã tới (PUT xong
+    muộn, hoặc trình duyệt báo lỗi nhầm) thì vẫn xử lý bình thường.
     """
     with db.connect() as conn:
         row = conn.execute(
             "UPDATE jobs SET status = 'PROCESSING', attempts = attempts + 1, worker = %s, "
-            "started_at = now(), error = NULL "
-            "WHERE id = %s AND status IN ('PENDING', 'PROCESSING') RETURNING attempts",
-            (WORKER_NAME, job_id),
+            "started_at = now(), finished_at = NULL, error = NULL "
+            "WHERE id = %s AND (status IN ('PENDING', 'PROCESSING') "
+            "                   OR (status = 'FAILED' AND error = ANY(%s))) RETURNING attempts",
+            (WORKER_NAME, job_id, list(db.UPLOAD_MISSING_ERRORS)),
         ).fetchone()
         if row:
             return row["attempts"]
@@ -174,6 +178,12 @@ def process_object(bucket, key):
         log.info("job %s da DONE, bo qua", job_id)
         return False
 
+    _render_and_store(bucket, key, shop_id, job_id)
+    return True
+
+
+def _render_and_store(bucket, key, shop_id, job_id):
+    """Đọc ảnh gốc, ghi 4 bản lên S3 rồi đánh dấu DONE. Job phải đã được claim."""
     data = _s3.get_object(Bucket=bucket, Key=key)["Body"].read()
     variants = make_variants(data, shop_id)
     for name, body in variants.items():
@@ -185,7 +195,76 @@ def process_object(bucket, key):
         )
     finish_job(job_id, "DONE")
     log.info("job %s xong (%s)", job_id, ", ".join(f"{n}={len(b) // 1024}KB" for n, b in variants.items()))
-    return True
+
+
+# ---------------------------------------------------------------- quét job bị kẹt
+# Job PENDING chỉ chạy khi S3 phát event lúc ảnh được PUT lên. Nếu PUT không thành công
+# (mạng lỗi, đóng tab, presigned URL hết hạn) thì không bao giờ có message -> job PENDING mãi.
+# Job PROCESSING cũng có thể kẹt nếu worker chết và message đã sang DLQ.
+# Worker (luôn có ít nhất 1 máy) quét định kỳ để đưa các job này về trạng thái cuối.
+MSG_NOT_UPLOADED = db.ERR_NOT_UPLOADED
+MSG_TOO_MANY = "Xử lý thất bại sau nhiều lần thử. Hãy tải ảnh lên lại."
+
+
+def _original_exists(bucket, key):
+    try:
+        _s3.head_object(Bucket=bucket, Key=key)
+        return True
+    except ClientError as exc:
+        # Không có quyền ListBucket thì S3 trả 403 thay vì 404 cho key không tồn tại
+        if exc.response.get("Error", {}).get("Code") in ("404", "403", "NoSuchKey", "NotFound"):
+            return False
+        raise
+
+
+def sweep_stuck_jobs(limit=None):
+    """Xử lý các job kẹt quá lâu. Trả về số job đã đụng tới.
+
+    FOR UPDATE SKIP LOCKED: nhiều worker quét cùng lúc không lấy trùng job.
+    """
+    limit = limit or config.SWEEP_BATCH
+    bucket = config.ORIGINALS_BUCKET
+    to_process = []
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT j.id, j.shop_id, j.status, j.attempts, i.original_key FROM jobs j "
+            "JOIN images i ON i.id = j.image_id "
+            "WHERE (j.status = 'PENDING' AND j.created_at < now() - make_interval(secs => %s)) "
+            "   OR (j.status = 'PROCESSING' AND j.started_at < now() - make_interval(secs => %s)) "
+            "ORDER BY j.created_at LIMIT %s FOR UPDATE OF j SKIP LOCKED",
+            (config.STALE_PENDING_SECONDS, config.STALE_PROCESSING_SECONDS, limit),
+        ).fetchall()
+        for row in rows:
+            job_id = str(row["id"])
+            if row["attempts"] >= config.MAX_RECEIVES:
+                error = MSG_TOO_MANY
+            elif not _original_exists(bucket, row["original_key"]):
+                error = MSG_NOT_UPLOADED
+            else:
+                # Ảnh có trên S3 nhưng không ai xử lý (message mất / đã vào DLQ): tự làm luôn
+                conn.execute(
+                    "UPDATE jobs SET status = 'PROCESSING', attempts = attempts + 1, worker = %s, "
+                    "started_at = now(), error = NULL WHERE id = %s",
+                    (WORKER_NAME, job_id),
+                )
+                to_process.append((row["original_key"], row["shop_id"], job_id))
+                continue
+            conn.execute(
+                "UPDATE jobs SET status = 'FAILED', error = %s, finished_at = now() WHERE id = %s",
+                (error, job_id),
+            )
+            log.warning("job %s ket o %s, chuyen FAILED: %s", job_id, row["status"], error)
+
+    for key, shop_id, job_id in to_process:
+        log.info("job %s ket nhung anh co tren S3, xu ly lai", job_id)
+        try:
+            _render_and_store(bucket, key, shop_id, job_id)
+        except PermanentError as exc:
+            finish_job(job_id, "FAILED", str(exc))
+        except Exception:
+            # Để PROCESSING; lần quét sau thử tiếp, quá MAX_RECEIVES lần thì FAILED
+            log.exception("xu ly lai job %s loi", job_id)
+    return len(rows)
 
 
 def _records(body):
@@ -268,7 +347,16 @@ def _mark_failed(msg, error):
 def run():
     db.init_schema()
     log.info("worker %s bat dau, queue=%s", WORKER_NAME, config.QUEUE_URL)
+    next_sweep = 0.0
     while True:
+        if time.monotonic() >= next_sweep:
+            next_sweep = time.monotonic() + config.SWEEP_EVERY_SECONDS
+            try:
+                # Quét đến khi hết job kẹt (mỗi lượt tối đa SWEEP_BATCH job)
+                while sweep_stuck_jobs() >= config.SWEEP_BATCH:
+                    pass
+            except Exception:
+                log.exception("quet job ket loi, lan sau thu lai")
         try:
             resp = _sqs.receive_message(
                 QueueUrl=config.QUEUE_URL,
