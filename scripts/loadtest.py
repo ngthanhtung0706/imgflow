@@ -55,16 +55,18 @@ def put_image(upload, content):
         return None, type(exc).__name__
 
 
-def wait_for_jobs(session, base_url, pending_ids, deadline):
+def wait_for_jobs(session, base_url, pending_ids, deadline, run_id):
     observed = {}
     pending = set(pending_ids)
     while pending:
         remaining = deadline - monotonic()
         if remaining <= 0:
             break
+        # Lọc theo run_id (có trong tên file): chạy nhiều loadtest song song thì job của lượt này
+        # vẫn nằm trong kết quả, không bị đẩy ra ngoài 1000 job mới nhất
         response = session.get(
             f"{base_url}/api/jobs",
-            params={"limit": 1000},
+            params={"limit": 1000, "q": run_id},
             timeout=min(15, remaining),
             allow_redirects=False,
         )
@@ -123,6 +125,7 @@ def run(args, session):
     expected = {}
     upload_bytes = 0
     corrupt_id = None
+    put_failed = []
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         futures = {executor.submit(put_image, item, contents[item["name"]]): item for item in uploads}
         for future in as_completed(futures):
@@ -131,6 +134,7 @@ def run(args, session):
             status, error = future.result()
             if status is None or not 200 <= status < 300:
                 print(f"PUT lỗi: {name} job={job_id} HTTP={status} lỗi={error}", flush=True)
+                put_failed.append(job_id)
                 continue
             if name == corrupt_name:
                 corrupt_id = job_id
@@ -138,6 +142,13 @@ def run(args, session):
             upload_bytes += len(contents[name])
 
     upload_end = monotonic()
+    if put_failed:
+        # Báo server để các ảnh này thành "Lỗi" thay vì nằm "Chờ" trên gallery
+        try:
+            session.post(f"{base_url}/api/uploads/failed", json={"job_ids": put_failed},
+                         timeout=20, allow_redirects=False)
+        except requests.RequestException as exc:
+            print(f"Không báo được ảnh PUT lỗi: {type(exc).__name__}", flush=True)
     elapsed = upload_end - upload_start
     print(f"Cấp URL: {upload_start - started_at:.2f} s")
     print(f"PUT: {len(expected)}/{len(uploads)} thành công trong {elapsed:.2f} s"
@@ -145,7 +156,7 @@ def run(args, session):
     if corrupt_id:
         print(f"Job ảnh hỏng: {corrupt_id}", flush=True)
 
-    observed = wait_for_jobs(session, base_url, expected, upload_end + args.wait_seconds)
+    observed = wait_for_jobs(session, base_url, expected, upload_end + args.wait_seconds, run_id)
     counts = Counter(observed.values())
     print(f"DONE={counts['DONE']} FAILED={counts['FAILED']} chưa kết thúc={len(expected) - len(observed)}")
     for job_id, status in expected.items():

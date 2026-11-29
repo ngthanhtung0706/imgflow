@@ -7,9 +7,10 @@
   const VARIANT_TEXT = { full: "Full", "1080": "1080 px", "600": "600 px", thumb: "Thumb" };
   const VARIANT_ORDER = ["full", "1080", "600", "thumb"];
   const PARALLEL = 6;
+  const BATCH = 100; // số ảnh mỗi lần xin presigned URL
   const POLL_MS = 3000;
 
-  const state = { jobs: [], status: "ALL", q: "", group: false, signature: "", modalId: null, modalSig: "", variant: "1080" };
+  const state = { jobs: [], total: 0, status: "ALL", q: "", group: false, signature: "", modalId: null, modalSig: "", variant: "1080" };
 
   // ---------------------------------------------------------------- tiện ích
   async function api(path, options) {
@@ -72,40 +73,57 @@
     btn.disabled = true;
     upProgress.hidden = false;
     upBar.style.width = "0";
+    const total = files.length;
+    let done = 0, failed = 0;
+    const showProgress = () => {
+      upBar.style.width = Math.round(((done + failed) / total) * 100) + "%";
+      statusEl.textContent = `Đã tải ${done}/${total}` + (failed ? `, lỗi ${failed}` : "");
+    };
     try {
-      statusEl.textContent = `Đang xin quyền tải ${files.length} ảnh...`;
-      const { uploads } = await api("/api/uploads", {
-        method: "POST",
-        body: JSON.stringify({
-          product: form.product.value,
-          files: files.map((f) => ({ name: f.name, type: f.type, size: f.size })),
-        }),
-      });
-      refresh();
+      statusEl.textContent = `Đang xin quyền tải ${total} ảnh...`;
+      // Xin presigned URL theo từng đợt ngay trước khi tải. Xin một lần cho cả nghìn ảnh thì
+      // URL của những ảnh cuối hết hạn trước khi kịp PUT -> ảnh không lên S3, job kẹt "Chờ".
+      for (let start = 0; start < total; start += BATCH) {
+        const chunk = files.slice(start, start + BATCH);
+        const { uploads } = await api("/api/uploads", {
+          method: "POST",
+          body: JSON.stringify({
+            product: form.product.value,
+            files: chunk.map((f) => ({ name: f.name, type: f.type, size: f.size })),
+          }),
+        });
+        if (start === 0) refresh();
 
-      let done = 0, failed = 0, next = 0;
-      async function runOne() {
-        while (next < uploads.length) {
-          const i = next++;
-          const u = uploads[i];
-          try {
-            const res = await fetch(u.url, { method: "PUT", headers: u.headers, body: files[i] });
-            if (!res.ok) throw new Error("S3 " + res.status);
-            done++;
-          } catch (err) {
-            console.error(u.name, err);
-            failed++;
+        const failedIds = [];
+        let next = 0;
+        async function runOne() {
+          while (next < uploads.length) {
+            const i = next++;
+            const u = uploads[i];
+            try {
+              const res = await fetch(u.url, { method: "PUT", headers: u.headers, body: chunk[i] });
+              if (!res.ok) throw new Error("S3 " + res.status);
+              done++;
+            } catch (err) {
+              console.error(u.name, err);
+              failedIds.push(u.job_id);
+              failed++;
+            }
+            showProgress();
           }
-          upBar.style.width = Math.round(((done + failed) / uploads.length) * 100) + "%";
-          statusEl.textContent = `Đã tải ${done}/${uploads.length}` + (failed ? `, lỗi ${failed}` : "");
+        }
+        await Promise.all(Array.from({ length: PARALLEL }, runOne));
+        if (failedIds.length) {
+          // báo server để ảnh lỗi hiện "Lỗi" ngay thay vì nằm "Chờ" (worker cũng tự dọn nếu báo không được)
+          api("/api/uploads/failed", { method: "POST", body: JSON.stringify({ job_ids: failedIds }) })
+            .catch((err) => console.error(err));
         }
       }
-      await Promise.all(Array.from({ length: PARALLEL }, runOne));
       fileInput.value = "";
       describeSelection();
       statusEl.textContent += failed ? "" : " · xong, đang xử lý ảnh...";
     } catch (err) {
-      statusEl.textContent = "Lỗi: " + err.message;
+      statusEl.textContent = (done || failed ? `Đã tải ${done}/${total}. ` : "") + "Lỗi: " + err.message;
     } finally {
       btn.disabled = false;
       setTimeout(() => { upProgress.hidden = true; }, 1500);
@@ -180,14 +198,11 @@
   function renderGallery() {
     const list = state.jobs.filter(matches);
     const signature = JSON.stringify([state.status, state.q, state.group, list.map((j) => [j.job_id, j.status, j.duration_s])]);
-    $("result-count").textContent = state.jobs.length ? `Hiển thị ${list.length}/${state.jobs.length} ảnh` : "";
-    $("empty").hidden = state.jobs.length > 0;
-    if (state.jobs.length && !list.length) {
-      $("empty").hidden = false;
-      $("empty").textContent = "Không có ảnh nào khớp bộ lọc.";
-    } else {
-      $("empty").textContent = "Chưa có ảnh nào. Hãy tải ảnh lên để bắt đầu.";
-    }
+    // Server đã lọc theo trạng thái / từ khoá; state.total là tổng số ảnh khớp bộ lọc
+    $("result-count").textContent = list.length ? `Hiển thị ${list.length}/${Math.max(state.total, list.length)} ảnh` : "";
+    const filtered = state.status !== "ALL" || state.q;
+    $("empty").hidden = list.length > 0;
+    $("empty").textContent = filtered ? "Không có ảnh nào khớp bộ lọc." : "Chưa có ảnh nào. Hãy tải ảnh lên để bắt đầu.";
     if (signature === state.signature) return; // không đổi thì không vẽ lại, ảnh khỏi nhấp nháy
     state.signature = signature;
 
@@ -220,9 +235,15 @@
     if (!chip) return;
     state.status = chip.dataset.status;
     document.querySelectorAll("#filters .chip").forEach((c) => c.classList.toggle("active", c === chip));
-    renderGallery();
+    refresh(); // lấy danh sách theo trạng thái mới từ server rồi mới vẽ
   });
-  $("q").addEventListener("input", (e) => { state.q = e.target.value.trim().toLowerCase(); renderGallery(); });
+  let searchTimer = null;
+  $("q").addEventListener("input", (e) => {
+    state.q = e.target.value.trim().toLowerCase();
+    renderGallery();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(refresh, 300);
+  });
   $("group").addEventListener("change", (e) => { state.group = e.target.checked; renderGallery(); });
 
   // ---------------------------------------------------------------- khung xem chi tiết
@@ -319,13 +340,19 @@
   });
 
   // ---------------------------------------------------------------- cập nhật định kỳ
-  let busy = false;
+  let busy = false, again = false;
   async function refresh() {
-    if (busy) return;
+    if (busy) { again = true; return; } // bộ lọc đổi khi đang tải: tải lại ngay sau lượt này
     busy = true;
     try {
-      const [data, stats] = await Promise.all([api("/api/jobs"), api("/api/stats").catch(() => null)]);
+      const query = currentQuery();
+      const [data, stats] = await Promise.all([
+        api("/api/jobs" + (query ? "?" + query : "")),
+        api("/api/stats").catch(() => null),
+      ]);
+      if (query !== currentQuery()) { again = true; return; } // kết quả của bộ lọc cũ, bỏ
       state.jobs = data.jobs;
+      state.total = data.total != null ? data.total : data.jobs.length;
       $("updated").textContent = "Cập nhật lúc " + new Date().toLocaleTimeString("vi-VN");
       renderStats(data.summary, stats);
       renderGallery();
@@ -334,7 +361,15 @@
       console.error(err);
     } finally {
       busy = false;
+      if (again) { again = false; refresh(); }
     }
+  }
+
+  function currentQuery() {
+    const params = new URLSearchParams();
+    if (state.status !== "ALL") params.set("status", state.status);
+    if (state.q) params.set("q", state.q);
+    return params.toString();
   }
 
   refresh();
