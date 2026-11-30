@@ -13,6 +13,12 @@ from . import config
 
 JOB_STATUSES = ("PENDING", "PROCESSING", "DONE", "FAILED")
 
+# Lỗi "ảnh chưa lên S3": worker quét job kẹt ghi ERR_NOT_UPLOADED, web ghi ERR_UPLOAD_FAILED khi
+# trình duyệt báo PUT lỗi. Nếu sau đó S3 vẫn báo ảnh đã tới thì worker xử lý lại job như thường.
+ERR_NOT_UPLOADED = "Ảnh chưa được tải lên hết (mạng lỗi hoặc quá hạn). Hãy tải ảnh lên lại."
+ERR_UPLOAD_FAILED = "Tải ảnh lên không thành công. Hãy tải ảnh lên lại."
+UPLOAD_MISSING_ERRORS = (ERR_NOT_UPLOADED, ERR_UPLOAD_FAILED)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS shops (
     id            SERIAL PRIMARY KEY,
@@ -59,6 +65,11 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 
 CREATE INDEX IF NOT EXISTS jobs_shop_created_idx ON jobs (shop_id, created_at DESC);
+-- Lọc theo trạng thái trên gallery
+CREATE INDEX IF NOT EXISTS jobs_shop_status_created_idx ON jobs (shop_id, status, created_at DESC);
+-- Worker quét job PENDING/PROCESSING bị kẹt
+CREATE INDEX IF NOT EXISTS jobs_unfinished_idx ON jobs (created_at)
+    WHERE status IN ('PENDING', 'PROCESSING');
 """
 
 

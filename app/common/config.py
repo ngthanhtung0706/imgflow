@@ -51,6 +51,15 @@ RETRY_VISIBILITY = int(os.environ.get("RETRY_VISIBILITY", "10"))
 PRESIGN_EXPIRES = int(os.environ.get("PRESIGN_EXPIRES", "600"))
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
 
+# Worker quét job kẹt mỗi SWEEP_EVERY_SECONDS giây.
+# PENDING quá STALE_PENDING_SECONDS (phải > PRESIGN_EXPIRES để không đụng ảnh đang tải lên dở):
+#   ảnh không có trên S3 -> FAILED; có trên S3 nhưng chưa ai xử lý -> worker tự xử lý.
+# PROCESSING quá STALE_PROCESSING_SECONDS (> visibility timeout 300s của SQS): xử lý lại hoặc FAILED.
+SWEEP_EVERY_SECONDS = int(os.environ.get("SWEEP_EVERY_SECONDS", "60"))
+SWEEP_BATCH = int(os.environ.get("SWEEP_BATCH", "20"))
+STALE_PENDING_SECONDS = int(os.environ.get("STALE_PENDING_SECONDS", str(PRESIGN_EXPIRES + 300)))
+STALE_PROCESSING_SECONDS = int(os.environ.get("STALE_PROCESSING_SECONDS", "900"))
+
 
 _secret_cache = {"value": None, "at": 0.0}
 _SECRET_TTL = 300  # RDS có thể xoay vòng mật khẩu, nên chỉ nhớ 5 phút
